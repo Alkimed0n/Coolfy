@@ -6,7 +6,13 @@ Spotify için şeffaf masaüstü widget'ı: ortada dönen albüm kapağı, solda
 - Senkronize sözler: [LRCLIB](https://lrclib.net)
 - Electron, tamamen şeffaf ve çerçevesiz pencere
 
-## Kurulum
+## Kurulum (kullanıcılar için)
+
+[Releases](../../releases) sayfasından `Coolfy Setup x.y.z.exe` dosyasını indir ve çift tıkla. Kurulum bitince uygulama açılır, tarayıcıda Spotify hesabını bağlaman istenir. Bu kadar.
+
+Windows "tanınmayan uygulama" uyarısı gösterirse **Ek bilgi → Yine de çalıştır** de (uygulama imzasız).
+
+## Geliştirici kurulumu
 
 1. [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)'da bir uygulama oluştur.
    - Redirect URI: `http://127.0.0.1:8888/callback`

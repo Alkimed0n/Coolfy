@@ -194,6 +194,8 @@ function createTray() {
     { label: 'Pencereyi göster/gizle', click: () => (win.isVisible() ? win.hide() : win.showInactive()) },
     { label: 'Tıklamaları arkaya geçir', type: 'checkbox', checked: clickThrough, click: (i) => {
       clickThrough = i.checked; win.setIgnoreMouseEvents(clickThrough, { forward: true }); } },
+    { label: 'Windows ile başlat', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin, click: (i) => {
+      app.setLoginItemSettings({ openAtLogin: i.checked }); } },
     { label: 'Spotify hesabından çık', click: () => { try { fs.unlinkSync(tokenFile()); } catch {} tokens = null; poll(); } },
     { type: 'separator' },
     { label: 'Çıkış', click: () => app.quit() },
