@@ -155,7 +155,9 @@ async function poll() {
       at: Date.now(), lyrics, queue: lastQueue,
     });
   } catch (e) {
-    send('status', 'Hata: ' + e.message);
+    send('status', e.message === 'API 403'
+      ? 'Spotify erişimi reddetti (403). Hesabın uygulamanın kullanıcı listesine eklenmemiş olabilir, uygulama sahibine e-postanı ilet.'
+      : 'Hata: ' + e.message);
   }
 }
 
