@@ -5,12 +5,12 @@ const fs = require('fs');
 const path = require('path');
 
 const REDIRECT_URI = 'http://127.0.0.1:8888/callback';
-app.disableHardwareAcceleration(); // Windows'ta şeffaf pencere için daha güvenilir
-if (!app.requestSingleInstanceLock()) app.quit(); // aynı anda tek kopya çalışsın
+app.disableHardwareAcceleration(); // Windows'ta piksel bazlı şeffaf katman (ULW_ALPHA) için
+if (!app.requestSingleInstanceLock()) app.quit();
 const SCOPES = 'user-read-playback-state user-read-currently-playing user-modify-playback-state';
 const tokenFile = () => path.join(app.getPath('userData'), 'tokens.json');
 
-let win, tray, clickThrough = false;
+let win, tray, clickThrough = false, overQueue = false;
 let tokens = null;
 let lyricsCache = { key: null, lines: null };
 let lastQueueFetch = 0, lastQueue = [], lastTrackId = null;
@@ -27,7 +27,6 @@ function send(channel, data) { if (win && !win.isDestroyed()) win.webContents.se
 // ---------- Auth (PKCE) ----------
 function loadTokens() {
   try { tokens = JSON.parse(fs.readFileSync(tokenFile(), 'utf8')); } catch { tokens = null; }
-  // Eski izinlerle alınmış token'ı at, yeniden giriş istensin
   if (tokens && !(tokens.scope || '').includes('user-modify-playback-state')) tokens = null;
 }
 function saveTokens(t) {
@@ -39,14 +38,20 @@ function login() {
   return new Promise((resolve, reject) => {
     const verifier = b64url(crypto.randomBytes(64));
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
+    const expectedState = b64url(crypto.randomBytes(16));
     const server = http.createServer(async (req, res) => {
       const u = new URL(req.url, 'http://127.0.0.1:8888');
       if (u.pathname !== '/callback') { res.end(); return; }
       const code = u.searchParams.get('code');
+      const state = u.searchParams.get('state');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (!code || state !== expectedState) {
+        res.end('<h2>Giriş doğrulanamadı.</h2>');
+        server.close();
+        return reject(new Error('Giriş iptal edildi veya doğrulanamadı'));
+      }
       res.end('<h2>Coolfy bağlandı. Bu sekmeyi kapatabilirsin.</h2>');
       server.close();
-      if (!code) return reject(new Error('Giriş iptal edildi'));
       try {
         const r = await fetch('https://accounts.spotify.com/api/token', {
           method: 'POST',
@@ -65,7 +70,7 @@ function login() {
     server.listen(8888, '127.0.0.1', () => {
       const url = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
         client_id: clientId(), response_type: 'code', redirect_uri: REDIRECT_URI,
-        scope: SCOPES, code_challenge_method: 'S256', code_challenge: challenge,
+        scope: SCOPES, code_challenge_method: 'S256', code_challenge: challenge, state: expectedState,
       });
       shell.openExternal(url);
     });
@@ -126,12 +131,15 @@ async function getLyrics(track) {
 }
 
 // ---------- Poll ----------
+let loggingIn = false;
 async function poll() {
   try {
     if (!clientId()) return send('status', 'config.json içine Spotify Client ID yazmalısın.');
     if (!tokens) {
+      if (loggingIn) return;
+      loggingIn = true;
       send('status', 'Spotify girişi için tarayıcı açılıyor...');
-      await login();
+      try { await login(); } finally { loggingIn = false; }
     }
     const s = await api('/me/player?additional_types=track');
     if (!s || !s.item) return send('state', { idle: true });
@@ -161,11 +169,32 @@ async function poll() {
   }
 }
 
-// ---------- Window ----------
-// Kuyruktan şarkı seç: Spotify doğrudan kuyruğa atlamayı desteklemediği için "sonraki"yi n kez çağırır
+// ---------- Window & Click-Through ----------
+function syncMouseIgnore() {
+  if (!win || win.isDestroyed()) return;
+  const shouldIgnore = clickThrough && !overQueue;
+  if (shouldIgnore) {
+    win.setIgnoreMouseEvents(true, { forward: true });
+  } else {
+    win.setIgnoreMouseEvents(false);
+    send('repaint');
+    win.webContents.invalidate();
+  }
+}
+
+function resetTransparencyAndSync() {
+  if (!win || win.isDestroyed()) return;
+  win.setIgnoreMouseEvents(true, { forward: true });
+  setTimeout(() => {
+    syncMouseIgnore();
+    setTimeout(() => { send('repaint'); if (win && !win.isDestroyed()) win.webContents.invalidate(); }, 150);
+  }, 60);
+}
+
 let skipping = false;
-ipcMain.on('skip', async (_, n) => {
-  if (skipping || !tokens) return;
+ipcMain.on('skip', async (_, rawN) => {
+  const n = Number(rawN);
+  if (skipping || !tokens || !Number.isInteger(n) || n < 1 || n > 10) return;
   skipping = true;
   try {
     for (let i = 0; i < n; i++) { await api('/me/player/next', 'POST'); await new Promise(s => setTimeout(s, 250)); }
@@ -173,36 +202,96 @@ ipcMain.on('skip', async (_, n) => {
   skipping = false;
   lastQueueFetch = 0; poll();
 });
-// Tıklama geçirme açıkken sadece kuyruğun üstünde fare etkin olsun
-ipcMain.on('hover', (_, on) => { if (clickThrough && win) win.setIgnoreMouseEvents(!on, { forward: true }); });
+
+ipcMain.on('hover', (_, rawOn) => {
+  const on = Boolean(rawOn);
+  if (overQueue === on) return;
+  overQueue = on;
+  if (clickThrough) syncMouseIgnore();
+});
 
 function createWindow() {
   const { x, y, width, height } = screen.getPrimaryDisplay().bounds;
   win = new BrowserWindow({
-    x, y, width, height, icon: path.join(__dirname, 'assets', 'icon.ico'), transparent: true, backgroundColor: '#00000000', frame: false, hasShadow: false, thickFrame: false,
-    skipTaskbar: true, focusable: false, show: false,
-    webPreferences: { nodeIntegration: true, contextIsolation: false },
+    x, y, width, height: height - 1,
+    icon: path.join(__dirname, 'assets', 'icon.ico'),
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    roundedCorners: false,
+    hasShadow: false,
+    thickFrame: false,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
   });
-  if (clickThrough) win.setIgnoreMouseEvents(true, { forward: true });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.loadFile('index.html');
-  win.once('ready-to-show', () => win.showInactive());
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    resetTransparencyAndSync();
+  });
   win.webContents.on('did-finish-load', () => { poll(); });
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  tray.setContextMenu(Menu.buildFromTemplate([
+    {
+      label: 'Pencereyi göster/gizle',
+      click: () => {
+        if (win.isVisible()) {
+          win.hide();
+        } else {
+          win.showInactive();
+          resetTransparencyAndSync();
+        }
+      },
+    },
+    {
+      label: 'Tıklamaları arkaya geçir (kapak/sözler dahil)',
+      type: 'checkbox',
+      checked: clickThrough,
+      click: (i) => {
+        clickThrough = i.checked;
+        overQueue = false;
+        syncMouseIgnore();
+        updateTrayMenu();
+      },
+    },
+    {
+      label: 'Windows ile başlat',
+      type: 'checkbox',
+      checked: app.getLoginItemSettings().openAtLogin,
+      click: (i) => {
+        app.setLoginItemSettings({ openAtLogin: i.checked });
+        updateTrayMenu();
+      },
+    },
+    {
+      label: 'Spotify hesabından çık',
+      click: () => { try { fs.unlinkSync(tokenFile()); } catch {} tokens = null; poll(); },
+    },
+    { type: 'separator' },
+    { label: 'Çıkış', click: () => app.quit() },
+  ]));
 }
 
 function createTray() {
   tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.png')).resize({ width: 32, height: 32 }));
   tray.setToolTip('Coolfy');
-  const build = () => Menu.buildFromTemplate([
-    { label: 'Pencereyi göster/gizle', click: () => (win.isVisible() ? win.hide() : win.showInactive()) },
-    { label: 'Tıklamaları arkaya geçir', type: 'checkbox', checked: clickThrough, click: (i) => {
-      clickThrough = i.checked; win.setIgnoreMouseEvents(clickThrough, { forward: true }); } },
-    { label: 'Windows ile başlat', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin, click: (i) => {
-      app.setLoginItemSettings({ openAtLogin: i.checked }); } },
-    { label: 'Spotify hesabından çık', click: () => { try { fs.unlinkSync(tokenFile()); } catch {} tokens = null; poll(); } },
-    { type: 'separator' },
-    { label: 'Çıkış', click: () => app.quit() },
-  ]);
-  tray.setContextMenu(build());
+  updateTrayMenu();
 }
 
 app.whenReady().then(() => {

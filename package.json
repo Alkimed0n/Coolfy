@@ -1,6 +1,6 @@
 {
   "name": "coolfy",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "Spotify desktop lyrics widget",
   "author": "Alkimed0n",
   "license": "MIT",
@@ -18,6 +18,7 @@
     "productName": "Coolfy",
     "files": [
       "main.js",
+      "preload.js",
       "index.html",
       "config.json",
       "assets/**"
