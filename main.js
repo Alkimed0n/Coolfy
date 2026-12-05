@@ -1,103 +1,166 @@
-const { app, BrowserWindow, Tray, Menu, screen, shell, ipcMain, nativeImage } = require('electron');
-const http = require('http');
-const crypto = require('crypto');
+const { app, BrowserWindow, Tray, Menu, screen, nativeImage, session } = require('electron');
+const { autoUpdater } = require('electron-updater');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const REDIRECT_URI = 'http://127.0.0.1:8888/callback';
-app.disableHardwareAcceleration(); // Windows'ta piksel bazlı şeffaf katman (ULW_ALPHA) için
+const POWERSHELL_EXE = path.join(
+  process.env.SystemRoot || 'C:\\Windows',
+  'System32',
+  'WindowsPowerShell',
+  'v1.0',
+  'powershell.exe'
+);
+
+app.disableHardwareAcceleration();
 if (!app.requestSingleInstanceLock()) app.quit();
-const SCOPES = 'user-read-playback-state user-read-currently-playing user-modify-playback-state';
-const tokenFile = () => path.join(app.getPath('userData'), 'tokens.json');
 
-let win, tray, clickThrough = false, overQueue = false;
-let tokens = null;
+let overlayWin, tray, smtcProc = null;
+let smtcState = null;
 let lyricsCache = { key: null, lines: null };
-let lastQueueFetch = 0, lastQueue = [], lastTrackId = null;
+let coverCache = { key: null, url: '' };
+let updateState = 'idle', downloadPercent = 0, readyVersion = '', manualUpdateRequested = false;
 
-function clientId() {
-  try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8')).clientId.trim(); }
-  catch { return ''; }
+function fetchWithTimeout(url, opts = {}, ms = 8000) {
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(ms) });
 }
 
-const b64url = (b) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-function send(channel, data) { if (win && !win.isDestroyed()) win.webContents.send(channel, data); }
-
-// ---------- Auth (PKCE) ----------
-function loadTokens() {
-  try { tokens = JSON.parse(fs.readFileSync(tokenFile(), 'utf8')); } catch { tokens = null; }
-  if (tokens && !(tokens.scope || '').includes('user-modify-playback-state')) tokens = null;
-}
-function saveTokens(t) {
-  tokens = { ...tokens, ...t, expires_at: Date.now() + (t.expires_in - 60) * 1000 };
-  fs.writeFileSync(tokenFile(), JSON.stringify(tokens));
+function sendState(data) {
+  if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('state', data);
 }
 
-function login() {
-  return new Promise((resolve, reject) => {
-    const verifier = b64url(crypto.randomBytes(64));
-    const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
-    const expectedState = b64url(crypto.randomBytes(16));
-    const server = http.createServer(async (req, res) => {
-      const u = new URL(req.url, 'http://127.0.0.1:8888');
-      if (u.pathname !== '/callback') { res.end(); return; }
-      const code = u.searchParams.get('code');
-      const state = u.searchParams.get('state');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      if (!code || state !== expectedState) {
-        res.end('<h2>Giriş doğrulanamadı.</h2>');
-        server.close();
-        return reject(new Error('Giriş iptal edildi veya doğrulanamadı'));
+// Eski sürümlerden kalma token dosyaları varsa temizle
+function cleanupLegacyTokens() {
+  for (const name of ['tokens.bin', 'tokens.json']) {
+    try { fs.unlinkSync(path.join(app.getPath('userData'), name)); } catch {}
+  }
+}
+
+// ---------- Win32 DWM & WS_EX_LAYERED koruması ----------
+function getHwnd(w) {
+  if (!w || w.isDestroyed()) return 0;
+  const buf = w.getNativeWindowHandle();
+  const val = buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
+  return Number.isSafeInteger(val) && val > 0 ? val : 0;
+}
+
+function applyWin32Styles() {
+  if (process.platform !== 'win32') return;
+  const hOverlay = getHwnd(overlayWin);
+  if (!hOverlay) return;
+  const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinFix {
+  [StructLayout(LayoutKind.Sequential)] public struct MARGINS { public int l, r, t, b; }
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
+  [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS m);
+  [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
+  public static void Apply(long hwndVal) {
+    if (hwndVal <= 0) return;
+    IntPtr h = new IntPtr(hwndVal);
+    MARGINS m = new MARGINS { l = 0, r = 0, t = 0, b = 0 };
+    DwmExtendFrameIntoClientArea(h, ref m);
+    int ncrp = 1; DwmSetWindowAttribute(h, 2, ref ncrp, 4);
+    int bd = 1; DwmSetWindowAttribute(h, 38, ref bd, 4);
+    int ex = GetWindowLong(h, -20);
+    ex |= 0x00080020;
+    SetWindowLong(h, -20, ex);
+  }
+}
+"@
+[WinFix]::Apply(${hOverlay})
+`;
+  const enc = Buffer.from(ps, 'utf16le').toString('base64');
+  execFile(POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true }, () => {});
+}
+
+// ---------- Windows Yerel Medya Oturumu (SMTC) ----------
+function startSmtcWatcher() {
+  const parentPid = Math.trunc(process.pid);
+  if (process.platform !== 'win32' || smtcProc || !Number.isSafeInteger(parentPid)) return;
+  const ps = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$parentPid = ${parentPid}
+$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
+function Await($op, $type) {
+  $m = $asTaskGeneric.MakeGenericMethod($type)
+  $t = $m.Invoke($null, @($op))
+  if (-not $t.Wait(1500)) { return $null }
+  return $t.Result
+}
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$tick = 0
+while ($true) {
+  if (($tick++ % 5) -eq 0) {
+    if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { exit }
+  }
+  try {
+    $s = $mgr.GetSessions() | Where-Object { $_.SourceAppUserModelId -match 'Spotify' } | Select-Object -First 1
+    if (-not $s) {
+      Write-Output '{"active":false}'
+    } else {
+      $info = $s.GetPlaybackInfo()
+      $tl = $s.GetTimelineProperties()
+      $mp = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+      if (-not $mp -or -not $mp.Title) {
+        Write-Output '{"active":false}'
+      } else {
+        $obj = @{
+          active = $true
+          playing = ($info.PlaybackStatus.ToString() -eq 'Playing')
+          title = [string]$mp.Title
+          artist = [string]$mp.Artist
+          album = [string]$mp.AlbumTitle
+          pos = [int][Math]::Max(0, $tl.Position.TotalMilliseconds)
+          dur = [int][Math]::Max(0, $tl.EndTime.TotalMilliseconds)
+          updatedAt = [long]$tl.LastUpdatedTime.ToUnixTimeMilliseconds()
+        }
+        Write-Output (ConvertTo-Json -Compress $obj)
       }
-      res.end('<h2>Coolfy bağlandı. Bu sekmeyi kapatabilirsin.</h2>');
-      server.close();
+    }
+  } catch {
+    Write-Output '{"active":false}'
+  }
+  Start-Sleep -Milliseconds 900
+}
+`;
+  const enc = Buffer.from(ps, 'utf16le').toString('base64');
+  smtcProc = spawn(POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  let buf = '';
+  smtcProc.stdout.setEncoding('utf8');
+  smtcProc.stdout.on('data', (chunk) => {
+    buf += chunk;
+    if (buf.length > 65536) buf = '';
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('{')) continue;
       try {
-        const r = await fetch('https://accounts.spotify.com/api/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: clientId(), grant_type: 'authorization_code', code,
-            redirect_uri: REDIRECT_URI, code_verifier: verifier,
-          }),
-        });
-        const j = await r.json();
-        if (!j.access_token) throw new Error(JSON.stringify(j));
-        saveTokens(j); resolve();
-      } catch (e) { reject(e); }
-    });
-    server.on('error', reject);
-    server.listen(8888, '127.0.0.1', () => {
-      const url = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
-        client_id: clientId(), response_type: 'code', redirect_uri: REDIRECT_URI,
-        scope: SCOPES, code_challenge_method: 'S256', code_challenge: challenge, state: expectedState,
-      });
-      shell.openExternal(url);
-    });
+        smtcState = JSON.parse(line);
+        handleLocalTick();
+      } catch {}
+    }
   });
+  smtcProc.on('exit', () => { smtcProc = null; });
 }
 
-async function refresh() {
-  const r = await fetch('https://accounts.spotify.com/api/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId() }),
-  });
-  const j = await r.json();
-  if (!j.access_token) { tokens = null; try { fs.unlinkSync(tokenFile()); } catch {} throw new Error('refresh failed'); }
-  saveTokens({ refresh_token: tokens.refresh_token, ...j });
+function stopSmtcWatcher() {
+  if (smtcProc) {
+    try { smtcProc.kill(); } catch {}
+    smtcProc = null;
+  }
 }
 
-async function api(endpoint, method = 'GET') {
-  if (Date.now() > tokens.expires_at) await refresh();
-  const r = await fetch('https://api.spotify.com/v1' + endpoint, { method, headers: { Authorization: 'Bearer ' + tokens.access_token } });
-  if (r.status === 204 || (method !== 'GET' && r.ok)) return null;
-  if (r.status === 429) { await new Promise(s => setTimeout(s, (+r.headers.get('retry-after') || 5) * 1000)); return null; }
-  if (!r.ok) throw new Error('API ' + r.status);
-  return r.json();
-}
-
-// ---------- Lyrics (LRCLIB) ----------
+// ---------- Kapak & Sözler ----------
 function parseLrc(text) {
   const out = [];
   for (const line of text.split('\n')) {
@@ -107,22 +170,24 @@ function parseLrc(text) {
   return out;
 }
 
-async function getLyrics(track) {
-  const key = track.id;
+async function getLyrics(key, title, artist, album, durationMs) {
   if (lyricsCache.key === key) return lyricsCache.lines;
   let lines = null;
   try {
+    const primaryArtist = (artist || '').split(',')[0].trim();
     const p = new URLSearchParams({
-      track_name: track.name, artist_name: track.artists[0].name,
-      album_name: track.album.name, duration: Math.round(track.duration_ms / 1000),
+      track_name: title,
+      artist_name: primaryArtist,
+      album_name: album || title,
+      duration: Math.max(1, Math.round((durationMs || 180000) / 1000)),
     });
-    let r = await fetch('https://lrclib.net/api/get?' + p, { headers: { 'User-Agent': 'Coolfy/1.0' } });
+    let r = await fetchWithTimeout('https://lrclib.net/api/get?' + p, { headers: { 'User-Agent': 'Coolfy/1.0' } });
     let j = r.ok ? await r.json() : null;
     if (!j || !j.syncedLyrics) {
-      const s = new URLSearchParams({ track_name: track.name, artist_name: track.artists[0].name });
-      r = await fetch('https://lrclib.net/api/search?' + s, { headers: { 'User-Agent': 'Coolfy/1.0' } });
+      const s = new URLSearchParams({ track_name: title, artist_name: primaryArtist });
+      r = await fetchWithTimeout('https://lrclib.net/api/search?' + s, { headers: { 'User-Agent': 'Coolfy/1.0' } });
       const arr = r.ok ? await r.json() : [];
-      j = arr.find(x => x.syncedLyrics) || null;
+      j = Array.isArray(arr) ? (arr.find((x) => x.syncedLyrics) || null) : null;
     }
     if (j && j.syncedLyrics) lines = parseLrc(j.syncedLyrics);
   } catch {}
@@ -130,90 +195,89 @@ async function getLyrics(track) {
   return lines;
 }
 
-// ---------- Poll ----------
-let loggingIn = false;
-async function poll() {
+async function getCover(key, title, artist) {
+  if (coverCache.key === key) return coverCache.url;
+  let url = '';
+  const norm = (s) => (s || '').toLowerCase().trim();
+  const primaryArtist = norm((artist || '').split(',')[0]);
   try {
-    if (!clientId()) return send('status', 'config.json içine Spotify Client ID yazmalısın.');
-    if (!tokens) {
-      if (loggingIn) return;
-      loggingIn = true;
-      send('status', 'Spotify girişi için tarayıcı açılıyor...');
-      try { await login(); } finally { loggingIn = false; }
+    const term = encodeURIComponent(`${artist} ${title}`);
+    const r = await fetchWithTimeout(`https://itunes.apple.com/search?entity=song&limit=5&term=${term}`);
+    if (r.ok) {
+      const j = await r.json();
+      if (Array.isArray(j.results) && j.results.length) {
+        const match = j.results.find((x) => norm(x.artistName).includes(primaryArtist)) || j.results[0];
+        url = (match.artworkUrl100 || '').replace('100x100bb', '600x600bb');
+      }
     }
-    const s = await api('/me/player?additional_types=track');
-    if (!s || !s.item) return send('state', { idle: true });
-    const t = s.item;
-    if (t.id !== lastTrackId || Date.now() - lastQueueFetch > 15000) {
-      try {
-        const q = await api('/me/player/queue');
-        lastQueue = (q && q.queue || []).slice(0, 5).map(x => ({
-          name: x.name, artist: (x.artists || []).map(a => a.name).join(', '),
-          img: x.album && x.album.images && (x.album.images[x.album.images.length - 1] || {}).url,
-        }));
-      } catch {}
-      lastQueueFetch = Date.now();
+  } catch {}
+  if (!url) {
+    try {
+      const q = encodeURIComponent(`${artist} ${title}`);
+      const r = await fetchWithTimeout(`https://api.deezer.com/search?limit=3&q=${q}`);
+      if (r.ok) {
+        const j = await r.json();
+        if (Array.isArray(j.data) && j.data.length) {
+          const match = j.data.find((x) => x.artist && norm(x.artist.name).includes(primaryArtist)) || j.data[0];
+          if (match && match.album) {
+            url = match.album.cover_big || match.album.cover_medium || '';
+          }
+        }
+      }
+    } catch {}
+  }
+  coverCache = { key, url };
+  return url;
+}
+
+let updatingUi = false;
+async function handleLocalTick() {
+  if (updatingUi) return;
+  updatingUi = true;
+  try {
+    if (smtcState && smtcState.active && smtcState.title) {
+      const { title, artist, album, playing, pos, dur, updatedAt } = smtcState;
+      const trackKey = `${title}|${artist}`;
+      const now = Date.now();
+      const elapsed = playing && updatedAt > 0 ? Math.max(0, Math.min(300000, now - updatedAt)) : 0;
+      const currentPos = dur > 0 ? Math.min(dur, pos + elapsed) : pos + elapsed;
+
+      const [cover, lyrics] = await Promise.all([
+        getCover(trackKey, title, artist),
+        getLyrics(trackKey, title, artist, album, dur),
+      ]);
+
+      sendState({
+        idle: false,
+        id: trackKey,
+        name: title,
+        artist,
+        cover,
+        progress: currentPos,
+        duration: dur,
+        playing,
+        at: Date.now(),
+        lyrics,
+      });
+      return;
     }
-    lastTrackId = t.id;
-    const lyrics = await getLyrics(t);
-    send('state', {
-      idle: false, id: t.id, name: t.name, artist: t.artists.map(a => a.name).join(', '),
-      cover: t.album.images[0] && t.album.images[0].url,
-      progress: s.progress_ms, duration: t.duration_ms, playing: s.is_playing,
-      at: Date.now(), lyrics, queue: lastQueue,
-    });
-  } catch (e) {
-    send('status', e.message === 'API 403'
-      ? 'Spotify erişimi reddetti (403). Hesabın uygulamanın kullanıcı listesine eklenmemiş olabilir, uygulama sahibine e-postanı ilet.'
-      : 'Hata: ' + e.message);
+
+    sendState({ idle: true });
+  } catch {} finally {
+    updatingUi = false;
   }
 }
 
-// ---------- Window & Click-Through ----------
-function syncMouseIgnore() {
-  if (!win || win.isDestroyed()) return;
-  const shouldIgnore = clickThrough && !overQueue;
-  if (shouldIgnore) {
-    win.setIgnoreMouseEvents(true, { forward: true });
-  } else {
-    win.setIgnoreMouseEvents(false);
-    send('repaint');
-    win.webContents.invalidate();
-  }
+// ---------- Window ----------
+function computeOverlayBounds() {
+  const { x, y, width, height } = screen.getPrimaryDisplay().bounds;
+  const oh = 560;
+  return { x: x + 1, y: y + Math.round(height / 2) - Math.round(oh / 2), width: width - 2, height: oh };
 }
-
-function resetTransparencyAndSync() {
-  if (!win || win.isDestroyed()) return;
-  win.setIgnoreMouseEvents(true, { forward: true });
-  setTimeout(() => {
-    syncMouseIgnore();
-    setTimeout(() => { send('repaint'); if (win && !win.isDestroyed()) win.webContents.invalidate(); }, 150);
-  }, 60);
-}
-
-let skipping = false;
-ipcMain.on('skip', async (_, rawN) => {
-  const n = Number(rawN);
-  if (skipping || !tokens || !Number.isInteger(n) || n < 1 || n > 10) return;
-  skipping = true;
-  try {
-    for (let i = 0; i < n; i++) { await api('/me/player/next', 'POST'); await new Promise(s => setTimeout(s, 250)); }
-  } catch (e) { send('status', 'Atlama hatası (Premium gerekebilir): ' + e.message); }
-  skipping = false;
-  lastQueueFetch = 0; poll();
-});
-
-ipcMain.on('hover', (_, rawOn) => {
-  const on = Boolean(rawOn);
-  if (overQueue === on) return;
-  overQueue = on;
-  if (clickThrough) syncMouseIgnore();
-});
 
 function createWindow() {
-  const { x, y, width, height } = screen.getPrimaryDisplay().bounds;
-  win = new BrowserWindow({
-    x, y, width, height: height - 1,
+  overlayWin = new BrowserWindow({
+    ...computeOverlayBounds(),
     icon: path.join(__dirname, 'assets', 'icon.ico'),
     transparent: true,
     backgroundColor: '#00000000',
@@ -232,42 +296,134 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
       backgroundThrottling: false,
     },
   });
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (e) => e.preventDefault());
-  win.loadFile('index.html');
-  win.once('ready-to-show', () => {
-    win.showInactive();
-    resetTransparencyAndSync();
+  overlayWin.setIgnoreMouseEvents(true);
+  overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  overlayWin.webContents.on('will-navigate', (e) => e.preventDefault());
+  overlayWin.loadFile('index.html');
+
+  overlayWin.once('ready-to-show', () => {
+    overlayWin.showInactive();
+    applyWin32Styles();
   });
-  win.webContents.on('did-finish-load', () => { poll(); });
+  overlayWin.webContents.on('did-finish-load', () => {
+    startSmtcWatcher();
+    handleLocalTick();
+  });
+
+  screen.on('display-metrics-changed', () => {
+    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setBounds(computeOverlayBounds());
+  });
+}
+
+// ---------- Auto-Update & Tray ----------
+function notifyTray(title, content) {
+  if (!tray) return;
+  try { tray.displayBalloon({ title, content, iconType: 'info' }); } catch {}
+}
+
+function setupAutoUpdater() {
+  if (!app.isPackaged) return;
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    updateState = 'checking';
+    updateTrayMenu();
+  });
+  autoUpdater.on('update-available', (info) => {
+    updateState = 'downloading';
+    downloadPercent = 0;
+    updateTrayMenu();
+    if (manualUpdateRequested) {
+      notifyTray('Coolfy', `Yeni sürüm (v${info.version}) indiriliyor...`);
+    }
+  });
+  autoUpdater.on('download-progress', (p) => {
+    downloadPercent = Math.round(p.percent || 0);
+    updateTrayMenu();
+  });
+  autoUpdater.on('update-not-available', () => {
+    updateState = 'idle';
+    updateTrayMenu();
+    if (manualUpdateRequested) {
+      manualUpdateRequested = false;
+      notifyTray('Coolfy', `Coolfy güncel (v${app.getVersion()}).`);
+    }
+  });
+  autoUpdater.on('update-downloaded', (info) => {
+    updateState = 'ready';
+    readyVersion = info.version || '';
+    updateTrayMenu();
+    if (manualUpdateRequested) {
+      manualUpdateRequested = false;
+      stopSmtcWatcher();
+      autoUpdater.quitAndInstall(true, true);
+    } else {
+      notifyTray('Coolfy', `Yeni sürüm hazır (v${readyVersion}). Tepsi menüsünden kurabilirsin.`);
+    }
+  });
+  autoUpdater.on('error', () => {
+    updateState = 'idle';
+    updateTrayMenu();
+    if (manualUpdateRequested) {
+      manualUpdateRequested = false;
+      notifyTray('Coolfy', 'Güncelleme kontrolü başarısız oldu.');
+    }
+  });
+
+  setTimeout(() => { autoUpdater.checkForUpdates().catch(() => {}); }, 15000);
+}
+
+function restartApp() {
+  stopSmtcWatcher();
+  app.relaunch();
+  app.exit(0);
 }
 
 function updateTrayMenu() {
   if (!tray) return;
+  let updateItem;
+  if (!app.isPackaged) {
+    updateItem = { label: 'Değişiklikleri uygula / Yeniden başlat', click: restartApp };
+  } else if (updateState === 'ready') {
+    updateItem = {
+      label: `Güncellemeyi kur ve başlat (v${readyVersion})`,
+      click: () => { stopSmtcWatcher(); autoUpdater.quitAndInstall(true, true); },
+    };
+  } else if (updateState === 'downloading') {
+    updateItem = { label: `Güncelleme indiriliyor... (%${downloadPercent})`, enabled: false };
+  } else if (updateState === 'checking') {
+    updateItem = { label: 'Güncellemeler kontrol ediliyor...', enabled: false };
+  } else {
+    updateItem = {
+      label: `Güncellemeleri kontrol et (v${app.getVersion()})`,
+      click: () => {
+        manualUpdateRequested = true;
+        autoUpdater.checkForUpdates().catch(() => {
+          manualUpdateRequested = false;
+          updateState = 'idle';
+          updateTrayMenu();
+        });
+      },
+    };
+  }
+
   tray.setContextMenu(Menu.buildFromTemplate([
     {
       label: 'Pencereyi göster/gizle',
       click: () => {
-        if (win.isVisible()) {
-          win.hide();
+        if (!overlayWin || overlayWin.isDestroyed()) return;
+        if (overlayWin.isVisible()) {
+          overlayWin.hide();
         } else {
-          win.showInactive();
-          resetTransparencyAndSync();
+          overlayWin.showInactive();
+          applyWin32Styles();
         }
-      },
-    },
-    {
-      label: 'Tıklamaları arkaya geçir (kapak/sözler dahil)',
-      type: 'checkbox',
-      checked: clickThrough,
-      click: (i) => {
-        clickThrough = i.checked;
-        overQueue = false;
-        syncMouseIgnore();
-        updateTrayMenu();
       },
     },
     {
@@ -279,25 +435,28 @@ function updateTrayMenu() {
         updateTrayMenu();
       },
     },
-    {
-      label: 'Spotify hesabından çık',
-      click: () => { try { fs.unlinkSync(tokenFile()); } catch {} tokens = null; poll(); },
-    },
+    { type: 'separator' },
+    updateItem,
+    ...(app.isPackaged ? [{ label: 'Yeniden başlat', click: restartApp }] : []),
     { type: 'separator' },
     { label: 'Çıkış', click: () => app.quit() },
   ]));
 }
 
 function createTray() {
-  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.png')).resize({ width: 32, height: 32 }));
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'assets', iconFile)));
   tray.setToolTip('Coolfy');
   updateTrayMenu();
 }
 
 app.whenReady().then(() => {
-  loadTokens();
+  session.defaultSession.setPermissionRequestHandler((_, __, callback) => callback(false));
+  cleanupLegacyTokens();
   createWindow();
   createTray();
-  setInterval(poll, 2500);
+  setupAutoUpdater();
+  setInterval(handleLocalTick, 5000);
 });
-app.on('window-all-closed', () => app.quit());
+app.on('before-quit', stopSmtcWatcher);
+app.on('window-all-closed', () => { stopSmtcWatcher(); app.quit(); });

@@ -9,6 +9,9 @@
     "start": "electron .",
     "dist": "electron-builder --win nsis"
   },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
   "devDependencies": {
     "electron": "^33.0.0",
     "electron-builder": "^26.18.0"
@@ -16,16 +19,25 @@
   "build": {
     "appId": "com.alkimed0n.coolfy",
     "productName": "Coolfy",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Alkimed0n",
+        "repo": "Coolfy"
+      }
+    ],
     "files": [
       "main.js",
       "preload.js",
       "index.html",
-      "config.json",
+      "renderer.js",
       "assets/**"
     ],
     "win": {
       "icon": "assets/icon.ico",
-      "target": "nsis"
+      "target": "nsis",
+      "artifactName": "Coolfy-Setup-${version}.${ext}",
+      "verifyUpdateCodeSignature": false
     },
     "nsis": {
       "oneClick": true,
