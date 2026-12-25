@@ -16,8 +16,17 @@
 - **Hesap veya API Anahtarı Gerekmez:** Spotify geliştirici hesabı ya da `Client ID` kurulumu istemez. Çalan parçayı doğrudan Windows'un yerel medya oturumundan (**SMTC**) gerçek zamanlı okur; indirip anında kullanabilirsin.
 - **Senkronize Akan Şarkı Sözleri:** Şarkı sözlerini [LRCLIB](https://lrclib.net) üzerinden zaman damgalı olarak çeker ve çalan saniyeyle tam uyumlu, akıcı animasyonla gösterir.
 - **Dönen Plak Görünümü:** Yüksek çözünürlüklü albüm kapağını otomatik bulur, ortada dönen plak şeklinde sergiler ve şarkı duraklatıldığında dönüşü durdurur.
-- **Tamamen Şeffaf & Tıklama Geçirgen:** Masaüstü simgelerine veya arkadaki pencerelere tıklamanı engellemez, görev çubuğunda yer kaplamaz ve pencere odağını çalmaz.
+- **Masaüstü Oynatma Kontrolleri:** Albüm kapağının hemen altında yer alan **Önceki**, **Oynat / Duraklat** ve **Sonraki** tuşlarıyla Spotify'a geçmeden müziği doğrudan masaüstünden kontrol edebilirsin.
+- **Tamamen Şeffaf & Tıklama Geçirgen:** Oynatma tuşları dışındaki alanlar tıklamaları arkaya geçirir; masaüstü simgelerini veya arkadaki pencereleri engellemez, görev çubuğunda yer kaplamaz ve pencere odağını çalmaz.
 - **Tek Tıkla Otomatik Güncelleme:** Sistem tepsisindeki **Coolfy** simgesinden GitHub üzerindeki yeni sürümleri kontrol edip tek tıkla güncelleyebilirsin.
+
+---
+
+## 🆕 Yenilikler
+
+### v1.2.0
+- Albüm kapağının altına **Önceki**, **Duraklat / Oynat** ve **Sonraki** masaüstü oynatma kontrol tuşları eklendi.
+- Kontroller Windows yerel medya oturumu (**SMTC**) üzerinden doğrudan ve anlık çalışır; şarkı çalmıyorken kendiliğinden gizlenir.
 
 ---
 

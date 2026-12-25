@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, screen, nativeImage, session } = require('electron');
+const { app, BrowserWindow, Tray, Menu, screen, nativeImage, session, ipcMain } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
@@ -12,11 +12,13 @@ const POWERSHELL_EXE = path.join(
   'powershell.exe'
 );
 
+const ALLOWED_CONTROLS = new Set(['prev', 'toggle', 'next']);
+
 app.disableHardwareAcceleration();
 if (!app.requestSingleInstanceLock()) app.quit();
 
-let overlayWin, tray, smtcProc = null;
-let smtcState = null;
+let overlayWin, controlsWin, tray, smtcProc = null;
+let smtcState = null, userHidden = false;
 let lyricsCache = { key: null, lines: null };
 let coverCache = { key: null, url: '' };
 let updateState = 'idle', downloadPercent = 0, readyVersion = '', manualUpdateRequested = false;
@@ -27,6 +29,7 @@ function fetchWithTimeout(url, opts = {}, ms = 8000) {
 
 function sendState(data) {
   if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('state', data);
+  if (controlsWin && !controlsWin.isDestroyed()) controlsWin.webContents.send('state', data);
 }
 
 // Eski sürümlerden kalma token dosyaları varsa temizle
@@ -47,7 +50,8 @@ function getHwnd(w) {
 function applyWin32Styles() {
   if (process.platform !== 'win32') return;
   const hOverlay = getHwnd(overlayWin);
-  if (!hOverlay) return;
+  const hControls = getHwnd(controlsWin);
+  if (!hOverlay && !hControls) return;
   const ps = `
 Add-Type @"
 using System;
@@ -58,7 +62,7 @@ public class WinFix {
   [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
   [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS m);
   [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
-  public static void Apply(long hwndVal) {
+  public static void Apply(long hwndVal, bool passThrough) {
     if (hwndVal <= 0) return;
     IntPtr h = new IntPtr(hwndVal);
     MARGINS m = new MARGINS { l = 0, r = 0, t = 0, b = 0 };
@@ -66,12 +70,14 @@ public class WinFix {
     int ncrp = 1; DwmSetWindowAttribute(h, 2, ref ncrp, 4);
     int bd = 1; DwmSetWindowAttribute(h, 38, ref bd, 4);
     int ex = GetWindowLong(h, -20);
-    ex |= 0x00080020;
+    ex |= 0x00080000;
+    if (passThrough) ex |= 0x00000020; else ex &= ~0x00000020;
     SetWindowLong(h, -20, ex);
   }
 }
 "@
-[WinFix]::Apply(${hOverlay})
+[WinFix]::Apply(${hOverlay}, $true)
+[WinFix]::Apply(${hControls}, $false)
 `;
   const enc = Buffer.from(ps, 'utf16le').toString('base64');
   execFile(POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true }, () => {});
@@ -94,21 +100,25 @@ function Await($op, $type) {
   return $t.Result
 }
 $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$sin = [Console]::OpenStandardInput()
+$inBuf = New-Object byte[] 128
+$readTask = $sin.ReadAsync($inBuf, 0, $inBuf.Length)
 $tick = 0
 while ($true) {
   if (($tick++ % 5) -eq 0) {
-    if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { exit }
+    if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { [Environment]::Exit(0) }
   }
+  $s = $null
   try {
     $s = $mgr.GetSessions() | Where-Object { $_.SourceAppUserModelId -match 'Spotify' } | Select-Object -First 1
     if (-not $s) {
-      Write-Output '{"active":false}'
+      [Console]::Out.WriteLine('{"active":false}')
     } else {
       $info = $s.GetPlaybackInfo()
       $tl = $s.GetTimelineProperties()
       $mp = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
       if (-not $mp -or -not $mp.Title) {
-        Write-Output '{"active":false}'
+        [Console]::Out.WriteLine('{"active":false}')
       } else {
         $obj = @{
           active = $true
@@ -120,19 +130,40 @@ while ($true) {
           dur = [int][Math]::Max(0, $tl.EndTime.TotalMilliseconds)
           updatedAt = [long]$tl.LastUpdatedTime.ToUnixTimeMilliseconds()
         }
-        Write-Output (ConvertTo-Json -Compress $obj)
+        [Console]::Out.WriteLine((ConvertTo-Json -Compress $obj))
       }
     }
+    [Console]::Out.Flush()
   } catch {
-    Write-Output '{"active":false}'
+    [Console]::Out.WriteLine('{"active":false}')
+    [Console]::Out.Flush()
   }
-  Start-Sleep -Milliseconds 900
+  if ($readTask.Wait(900)) {
+    $n = $readTask.Result
+    if ($n -le 0) { [Environment]::Exit(0) }
+    $raw = [System.Text.Encoding]::UTF8.GetString($inBuf, 0, $n)
+    $readTask = $sin.ReadAsync($inBuf, 0, $inBuf.Length)
+    try {
+      if (-not $s) {
+        $s = $mgr.GetSessions() | Where-Object { $_.SourceAppUserModelId -match 'Spotify' } | Select-Object -First 1
+      }
+      if ($s) {
+        foreach ($cmd in ($raw -split "\\r?\\n")) {
+          $c = $cmd.Trim()
+          if ($c -eq 'prev') { $null = Await ($s.TrySkipPreviousAsync()) ([bool]) }
+          elseif ($c -eq 'toggle') { $null = Await ($s.TryTogglePlayPauseAsync()) ([bool]) }
+          elseif ($c -eq 'next') { $null = Await ($s.TrySkipNextAsync()) ([bool]) }
+        }
+        Start-Sleep -Milliseconds 120
+      }
+    } catch {}
+  }
 }
 `;
   const enc = Buffer.from(ps, 'utf16le').toString('base64');
   smtcProc = spawn(POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
     windowsHide: true,
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'ignore'],
   });
   let buf = '';
   smtcProc.stdout.setEncoding('utf8');
@@ -159,6 +190,19 @@ function stopSmtcWatcher() {
     smtcProc = null;
   }
 }
+
+function sendMediaCommand(action) {
+  if (!ALLOWED_CONTROLS.has(action)) return;
+  if (smtcProc && smtcProc.stdin && !smtcProc.stdin.destroyed) {
+    try { smtcProc.stdin.write(action + '\n'); } catch {}
+  }
+}
+
+ipcMain.on('control', (event, action) => {
+  if (!controlsWin || controlsWin.isDestroyed() || event.sender !== controlsWin.webContents) return;
+  if (typeof action !== 'string' || !ALLOWED_CONTROLS.has(action)) return;
+  sendMediaCommand(action);
+});
 
 // ---------- Kapak & Sözler ----------
 function parseLrc(text) {
@@ -230,6 +274,18 @@ async function getCover(key, title, artist) {
   return url;
 }
 
+function syncControlsVisibility(active) {
+  if (!controlsWin || controlsWin.isDestroyed()) return;
+  if (active && !userHidden) {
+    if (!controlsWin.isVisible()) {
+      controlsWin.showInactive();
+      applyWin32Styles();
+    }
+  } else if (controlsWin.isVisible()) {
+    controlsWin.hide();
+  }
+}
+
 let updatingUi = false;
 async function handleLocalTick() {
   if (updatingUi) return;
@@ -247,6 +303,7 @@ async function handleLocalTick() {
         getLyrics(trackKey, title, artist, album, dur),
       ]);
 
+      syncControlsVisibility(true);
       sendState({
         idle: false,
         id: trackKey,
@@ -262,22 +319,29 @@ async function handleLocalTick() {
       return;
     }
 
+    syncControlsVisibility(false);
     sendState({ idle: true });
   } catch {} finally {
     updatingUi = false;
   }
 }
 
-// ---------- Window ----------
-function computeOverlayBounds() {
+// ---------- Windows ----------
+function computeBounds() {
   const { x, y, width, height } = screen.getPrimaryDisplay().bounds;
+  const cx = x + Math.round(width / 2);
+  const cy = y + Math.round(height / 2);
   const oh = 560;
-  return { x: x + 1, y: y + Math.round(height / 2) - Math.round(oh / 2), width: width - 2, height: oh };
+  const cw = 200, ch = 58;
+  return {
+    overlay: { x: x + 1, y: cy - Math.round(oh / 2), width: width - 2, height: oh },
+    controls: { x: cx - Math.round(cw / 2), y: cy + 262, width: cw, height: ch },
+  };
 }
 
-function createWindow() {
-  overlayWin = new BrowserWindow({
-    ...computeOverlayBounds(),
+function baseWindowOpts(rect) {
+  return {
+    ...rect,
     icon: path.join(__dirname, 'assets', 'icon.ico'),
     transparent: true,
     backgroundColor: '#00000000',
@@ -300,23 +364,46 @@ function createWindow() {
       allowRunningInsecureContent: false,
       backgroundThrottling: false,
     },
-  });
+  };
+}
+
+function createWindows() {
+  const b = computeBounds();
+
+  overlayWin = new BrowserWindow(baseWindowOpts(b.overlay));
   overlayWin.setIgnoreMouseEvents(true);
   overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   overlayWin.webContents.on('will-navigate', (e) => e.preventDefault());
   overlayWin.loadFile('index.html');
 
+  controlsWin = new BrowserWindow(baseWindowOpts(b.controls));
+  controlsWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  controlsWin.webContents.on('will-navigate', (e) => e.preventDefault());
+  controlsWin.loadFile('controls.html');
+
+  let loadedCount = 0;
+  const onLoaded = () => {
+    loadedCount++;
+    if (loadedCount === 2) {
+      startSmtcWatcher();
+      handleLocalTick();
+    }
+  };
+
   overlayWin.once('ready-to-show', () => {
-    overlayWin.showInactive();
+    if (!userHidden) overlayWin.showInactive();
     applyWin32Styles();
   });
-  overlayWin.webContents.on('did-finish-load', () => {
-    startSmtcWatcher();
-    handleLocalTick();
+  controlsWin.once('ready-to-show', () => {
+    applyWin32Styles();
   });
+  overlayWin.webContents.on('did-finish-load', onLoaded);
+  controlsWin.webContents.on('did-finish-load', onLoaded);
 
   screen.on('display-metrics-changed', () => {
-    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setBounds(computeOverlayBounds());
+    const nb = computeBounds();
+    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setBounds(nb.overlay);
+    if (controlsWin && !controlsWin.isDestroyed()) controlsWin.setBounds(nb.controls);
   });
 }
 
@@ -418,10 +505,15 @@ function updateTrayMenu() {
       label: 'Pencereyi göster/gizle',
       click: () => {
         if (!overlayWin || overlayWin.isDestroyed()) return;
-        if (overlayWin.isVisible()) {
+        userHidden = !userHidden;
+        if (userHidden) {
           overlayWin.hide();
+          if (controlsWin && !controlsWin.isDestroyed()) controlsWin.hide();
         } else {
           overlayWin.showInactive();
+          if (smtcState && smtcState.active && controlsWin && !controlsWin.isDestroyed()) {
+            controlsWin.showInactive();
+          }
           applyWin32Styles();
         }
       },
@@ -453,7 +545,7 @@ function createTray() {
 app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((_, __, callback) => callback(false));
   cleanupLegacyTokens();
-  createWindow();
+  createWindows();
   createTray();
   setupAutoUpdater();
   setInterval(handleLocalTick, 5000);
